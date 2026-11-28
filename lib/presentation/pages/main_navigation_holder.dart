@@ -225,8 +225,18 @@ class _MainNavigationHolderState extends State<MainNavigationHolder> {
           );
         }
       },
-      child: Scaffold(
-        body: _pages[_currentIndex],
+      child: PopScope(
+        canPop: _currentIndex == 0,
+        onPopInvokedWithResult: (didPop, result) {
+          if (didPop) return;
+          if (_currentIndex != 0) {
+            setState(() {
+              _currentIndex = 0;
+            });
+          }
+        },
+        child: Scaffold(
+          body: _pages[_currentIndex],
         bottomNavigationBar: BottomAppBar(
           color: AppColors.cardCleanWhite,
           surfaceTintColor: Colors.transparent,
@@ -406,6 +416,7 @@ class _MainNavigationHolderState extends State<MainNavigationHolder> {
               ],
             ),
           ),
+        ),
         ),
       ),
     );

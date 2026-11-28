@@ -3,7 +3,6 @@ package com.musantek.juamea
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import io.flutter.FlutterInjector
 import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
@@ -14,13 +13,16 @@ import java.nio.channels.FileChannel
 
 /**
  * Native INT8 LiteRT/TFLite vision runner for SautiLM-Nuru-Agri (224x224x3 -> 9-class probabilities).
- * Loads exclusively from the bundled APK asset `assets/models/sautilm-nuru-agri.tflite`
- * and center-crops rectangular camera photos to square aspect ratio before resizing to 224x224
- * so leaf veins and mosaic lesions are never distorted.
+ * Hosted strictly inside the isolated `:nuru_vision` process (`NuruVisionService`) so
+ * `libtensorflowlite_jni.so` never shares a process address space with `libLiteRtLm.so`.
  */
-class NuruVisionInterpreter(private val context: Context) {
+class NuruVisionInterpreter(
+    private val context: Context,
+    private val assetLookupKey: String = DEFAULT_ASSET_KEY,
+) {
     companion object {
-        private const val ASSET_KEY = "assets/models/sautilm-nuru-agri.tflite"
+        const val ASSET_KEY = "assets/models/sautilm-nuru-agri.tflite"
+        const val DEFAULT_ASSET_KEY = "flutter_assets/$ASSET_KEY"
         private const val INPUT_SIZE = 224
         private const val NUM_CLASSES = 9
     }
@@ -28,11 +30,11 @@ class NuruVisionInterpreter(private val context: Context) {
     private var interpreter: Interpreter? = null
 
     private fun loadModelBuffer(): ByteBuffer? {
-        return try {
-            val lookupKey = FlutterInjector.instance().flutterLoader().getLookupKeyForAsset(ASSET_KEY)
+        val candidates = listOf(assetLookupKey, DEFAULT_ASSET_KEY, ASSET_KEY).distinct()
+        for (lookupKey in candidates) {
             try {
                 val afd = context.assets.openFd(lookupKey)
-                FileInputStream(afd.fileDescriptor).use { fis ->
+                return FileInputStream(afd.fileDescriptor).use { fis ->
                     val channel = fis.channel
                     val mapped: MappedByteBuffer = channel.map(
                         FileChannel.MapMode.READ_ONLY,
@@ -42,21 +44,31 @@ class NuruVisionInterpreter(private val context: Context) {
                     mapped
                 }
             } catch (_: Exception) {
-                // Fallback if APK packaging compressed the asset: load directly into native ByteBuffer
-                context.assets.open(lookupKey).use { input ->
-                    val bytes = input.readBytes()
-                    ByteBuffer.allocateDirect(bytes.size)
-                        .order(ByteOrder.nativeOrder())
-                        .apply {
-                            put(bytes)
-                            rewind()
-                        }
+                try {
+                    return context.assets.open(lookupKey).use { input ->
+                        val bytes = input.readBytes()
+                        ByteBuffer.allocateDirect(bytes.size)
+                            .order(ByteOrder.nativeOrder())
+                            .apply {
+                                put(bytes)
+                                rewind()
+                            }
+                    }
+                } catch (_: Exception) {
+                    // Try next candidate path
                 }
             }
-        } catch (e: Exception) {
-            android.util.Log.e("JuameaNuru", "Failed to load $ASSET_KEY", e)
-            null
         }
+        android.util.Log.e("JuameaNuru", "Failed to load Nuru TFLite asset from candidates=$candidates")
+        return null
+    }
+
+    @Synchronized
+    fun close() {
+        try {
+            interpreter?.close()
+        } catch (_: Exception) {}
+        interpreter = null
     }
 
     private fun centerSquareCrop(src: Bitmap): Bitmap {

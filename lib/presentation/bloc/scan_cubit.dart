@@ -97,7 +97,7 @@ class ScanCubit extends Cubit<ScanState> {
           textLower.contains("objet non agricole");
 
       if (isNonLeaf) {
-        dev.log("Non-leaf detected by Gemma VLM. Aborting DB insert and emitting ScanFailure with isNotALeaf=true.", name: 'SCAN_CUBIT');
+        dev.log("Non-leaf detected by SautiLM-Nuru-Agri. Aborting DB insert and emitting ScanFailure with isNotALeaf=true.", name: 'SCAN_CUBIT');
         final strings = JuameaStrings.of(
           JuameaLanguageX.fromCode(SQLiteHelper.currentLanguageCode),
         );
@@ -107,6 +107,14 @@ class ScanCubit extends Cubit<ScanState> {
           userMessage: strings.scanNotLeafMessage,
           isNotALeaf: true,
         ));
+        return;
+      }
+
+      // Honest abstention when visual confidence is below manifest threshold (< 55 %):
+      // display the uncertain notice cleanly WITHOUT saving a false crop disease into history.
+      if (cleanDiagnostic.contains(kUncertainLeafPrefix)) {
+        dev.log("Uncertain leaf classification (< 55 %). Displaying notice without DB insert.", name: 'SCAN_CUBIT');
+        emit(ScanSuccess(cleanDiagnostic, image));
         return;
       }
 
@@ -129,9 +137,9 @@ class ScanCubit extends Cubit<ScanState> {
           textLower.contains("saine");
 
       // 2. Extract Crop Name
-      final cropMatch = RegExp(r'Culture\s*:\s*([^\n\.\-\(\)]+)', caseSensitive: false).firstMatch(cleanDiagnostic);
+      final cropMatch = RegExp(r'Culture\**\s*:\**\s*([^\n\.\-\(\)]+)', caseSensitive: false).firstMatch(cleanDiagnostic);
       if (cropMatch != null && cropMatch.group(1) != null) {
-        final extractedCrop = cropMatch.group(1)!.trim();
+        final extractedCrop = cropMatch.group(1)!.replaceAll('*', '').trim();
         if (extractedCrop.length > 2 && extractedCrop.length < 35 &&
             !extractedCrop.toLowerCase().contains("inconnue") &&
             !extractedCrop.toLowerCase().contains("plante")) {
@@ -163,9 +171,9 @@ class ScanCubit extends Cubit<ScanState> {
       if (isHealthy) {
         disease = "Feuille Saine";
       } else {
-        final diseaseMatch = RegExp(r'Maladie(?:\s*suspectée)?\s*:\s*([^\n\.\(\)]+)', caseSensitive: false).firstMatch(cleanDiagnostic);
+        final diseaseMatch = RegExp(r'Maladie(?:\s*suspectée)?\**\s*:\**\s*([^\n\.\(\)]+)', caseSensitive: false).firstMatch(cleanDiagnostic);
         if (diseaseMatch != null && diseaseMatch.group(1) != null) {
-          final extractedDisease = diseaseMatch.group(1)!.trim();
+          final extractedDisease = diseaseMatch.group(1)!.replaceAll('*', '').trim();
           if (extractedDisease.length > 2 && extractedDisease.length < 50 &&
               !extractedDisease.toLowerCase().contains("aucune") &&
               !extractedDisease.toLowerCase().contains("saine")) {
@@ -188,9 +196,9 @@ class ScanCubit extends Cubit<ScanState> {
         }
       }
 
-      // 4. Extract real Confidence Score (supports "Niveau de confiance (TFLite INT8) : 84%" and "Confiance : 84%")
+      // 4. Extract real Confidence Score (supports bold Markdown and spaces before %)
       final confidenceMatch = RegExp(
-        r'(?:confiance|Niveau)[^:\n]*:\s*(\d{1,3})\s*%',
+        r'(?:confiance|Niveau)[^:\n]*:\**\s*(\d{1,3})\s*%',
         caseSensitive: false,
       ).firstMatch(cleanDiagnostic);
       if (confidenceMatch != null && confidenceMatch.group(1) != null) {

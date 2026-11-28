@@ -2,9 +2,7 @@ import 'dart:developer' as dev;
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/services.dart';
-import 'package:flutter_edge_ai/flutter_edge_ai.dart';
 
-import 'package:juamea/core/services/gemma_engine_manager.dart';
 import 'package:juamea/core/utils/text_sanitizer.dart';
 import 'package:juamea/data/datasources/sqlite_helper.dart';
 
@@ -15,9 +13,12 @@ abstract class GemmaLocalSource {
 const String kNonLeafRejectionMessage =
     "L'image capturée ne semble pas être une feuille de plante. Veuillez reprendre une photo en ciblant clairement une feuille de votre culture.";
 
-/// Structured result emitted by Pass-1 lightweight visual triage (SautiLM-Nuru-Agri or pixel VLM triage).
+const String kUncertainLeafPrefix = 'DIAGNOSTIC INCERTAIN';
+
+/// Structured result emitted by Pass-1 lightweight visual triage (SautiLM-Nuru-Agri).
 class NuruVisionClassification {
   final bool isPlantLeaf;
+  final bool isUncertain;
   final String cropLabel;
   final String diseaseHint;
   final String visualObservations;
@@ -25,6 +26,7 @@ class NuruVisionClassification {
 
   const NuruVisionClassification({
     required this.isPlantLeaf,
+    this.isUncertain = false,
     required this.cropLabel,
     this.diseaseHint = '',
     this.visualObservations = '',
@@ -148,13 +150,17 @@ typedef CropSynthesisGenerator = Future<String> Function({
   required String userPrompt,
 });
 
-/// Decodes SautiLM-Nuru-Agri INT8 TFLite softmax probabilities matching `nuru_vision_trainer.py`.
+/// Decodes SautiLM-Nuru-Agri INT8 TFLite softmax probabilities matching `sautilm-nuru-agri.manifest.json`.
 class NuruTfliteDecoder {
   NuruTfliteDecoder._();
 
-  static const double defaultAbstentionThreshold = 0.50;
+  /// Matches `sautilm-nuru-agri.manifest.json` (`"abstention_threshold": 0.55`).
+  /// Any leaf prediction below 55 % or with an ambiguous margin between top-1 and top-2
+  /// emits an honest `isUncertain: true` abstention instead of forcing a wrong crop label.
+  static const double defaultAbstentionThreshold = 0.55;
   static const double nonPlantRejectThreshold = 0.45;
   static const double minimumPlantClassProb = 0.30;
+  static const double minimumTopTwoMargin = 0.12;
 
   static const List<String> labels = [
     'non_plant',
@@ -259,25 +265,31 @@ class NuruTfliteDecoder {
     }
 
     final info = _meta[bestLabel]!;
-    if (bestProb < threshold) {
+    final margin = secondProb >= 0 ? (bestProb - secondProb) : bestProb;
+    if (bestProb < threshold || (bestProb < 0.70 && margin < minimumTopTwoMargin)) {
       final runnerUp = (secondIdx > 0 && _meta.containsKey(labels[secondIdx]))
           ? _meta[labels[secondIdx]]!.disease
           : null;
       final confPct = (bestProb * 100).round();
+      final secondPct = secondProb > 0 ? (secondProb * 100).round() : 0;
       final extraHint = runnerUp != null
-          ? ' Confiance modérée ($confPct %) — hypothèse secondaire : $runnerUp. Reprenez une photo nette en lumière naturelle pour affiner.'
-          : ' Confiance modérée ($confPct %) — reprenez une photo nette en lumière naturelle pour confirmer.';
+          ? 'Pistes visuelles non confirmées : ${info.disease} ($confPct %) vs $runnerUp ($secondPct %).'
+          : 'Piste visuelle non confirmée : ${info.disease} ($confPct %).';
       return NuruVisionClassification(
         isPlantLeaf: true,
-        cropLabel: info.crop,
-        diseaseHint: '${info.disease} (à confirmer)',
-        visualObservations: '${info.obs}$extraHint',
+        isUncertain: true,
+        cropLabel: 'Inconnue (incertain)',
+        diseaseHint: 'Diagnostic incertain ($confPct %)',
+        visualObservations:
+            'Confiance insuffisante ($confPct %, seuil minimal 55 %). $extraHint '
+            'SautiLM-Nuru-Agri reconnaît uniquement 5 cultures (Manioc, Maïs, Banane, Haricot, Tomate) sur photo directe en lumière naturelle (pas de photo d\'écran).',
         confidence: bestProb,
       );
     }
 
     return NuruVisionClassification(
       isPlantLeaf: true,
+      isUncertain: false,
       cropLabel: info.crop,
       diseaseHint: info.disease,
       visualObservations: info.obs,
@@ -288,24 +300,26 @@ class NuruTfliteDecoder {
 
 typedef NativeTfliteClassifyFn = Future<List<double>?> Function(Uint8List imageBytes);
 
-/// Runs fast SautiLM-Nuru-Agri INT8 TFLite inference on Android when the `.tflite` bundle
-/// is present, falling back seamlessly to `_VlmPixelPassOneClassifier` otherwise.
+/// Runs fast SautiLM-Nuru-Agri INT8 TFLite inference inside an isolated Android `:nuru_vision`
+/// process via MethodChannel (`com.musantek.juamea/nuru_vision`), keeping `libtensorflowlite_jni.so`
+/// completely isolated from `libLiteRtLm.so`.
 class TfliteNuruVisionClassifier implements NuruVisionClassifier {
   static const MethodChannel _channel = MethodChannel('com.musantek.juamea/nuru_vision');
   final NativeTfliteClassifyFn? _nativeInvokeOverride;
-  final NuruVisionClassifier _fallback;
+  final NuruVisionClassifier? _fallback;
 
   TfliteNuruVisionClassifier({
     NativeTfliteClassifyFn? nativeInvokeOverride,
     NuruVisionClassifier? fallback,
   })  : _nativeInvokeOverride = nativeInvokeOverride,
-        _fallback = fallback ?? _VlmPixelPassOneClassifier();
+        _fallback = fallback;
 
   @override
   Future<NuruVisionClassification> classifyCropImage(
     Uint8List imageBytes,
     String userPromptHint,
   ) async {
+    Object? nativeError;
     try {
       final probs = _nativeInvokeOverride != null
           ? await _nativeInvokeOverride(imageBytes)
@@ -316,60 +330,20 @@ class TfliteNuruVisionClassifier implements NuruVisionClassifier {
         return NuruTfliteDecoder.fromOutputProbabilities(probs);
       }
     } catch (e) {
+      nativeError = e;
       dev.log(
-        'Nuru TFLite native fallback to VLM triage: $e',
+        'Nuru TFLite isolated service error: $e',
         name: 'GEMMA_LOCAL_SOURCE',
       );
     }
-    return _fallback.classifyCropImage(imageBytes, userPromptHint);
-  }
-}
-
-class _VlmPixelPassOneClassifier implements NuruVisionClassifier {
-  @override
-  Future<NuruVisionClassification> classifyCropImage(
-    Uint8List imageBytes,
-    String userPromptHint,
-  ) async {
-    final model = await _getVisionModel();
-    final session = await model.createSession();
-    const triagePrompt = '''
-EXAMEN VISUEL RAPIDE (TRIAGE SAUTILM-NURU — NE GÉNÈRE AUCUNE ANALYSE LONGUE) :
-Observe uniquement les pixels de cette image :
-1. Est-ce clairement une feuille ou plante agricole ? (oui/non)
-2. Si oui : Culture probable (Maïs, Manioc, Haricot, Bananier, Tomate, Caféier, Riz, Arachide ou Inconnue)
-3. Symptômes ou maladie visuelle probable (ou "sain" / "inconnue")
-
-Réponds STRICTEMENT avec ces 4 lignes :
-IS_LEAF: oui|non
-CROP: <culture>
-DISEASE: <maladie_ou_symptome>
-SYMPTOMS: <description_courte_des_lesions>
-''';
-    await session.addQueryChunk(
-      Message.withImage(
-        text: triagePrompt,
-        imageBytes: imageBytes,
-        isUser: true,
-      ),
-    );
-    final raw = await session.getResponse();
-    GemmaEngineManager.resetChatSession();
-    return NuruVisionClassification.fromPassOneResponse(raw);
-  }
-}
-
-Future<InferenceModel> _getVisionModel() async {
-  try {
-    return await FlutterEdgeAi.getActiveModel(
-      supportImage: true,
-      maxTokens: 4096,
-      preferredBackend: PreferredBackend.cpu,
-    );
-  } catch (_) {
-    return await FlutterEdgeAi.getActiveModel(
-      supportImage: true,
-      maxTokens: 4096,
+    final fallback = _fallback;
+    if (fallback != null) {
+      return fallback.classifyCropImage(imageBytes, userPromptHint);
+    }
+    throw Exception(
+      nativeError != null
+          ? "Le moteur de vision SautiLM-Nuru-Agri a rencontré une erreur hors ligne : $nativeError"
+          : "Le moteur de vision SautiLM-Nuru-Agri n'a pas renvoyé de classification valide.",
     );
   }
 }
@@ -389,91 +363,81 @@ class GemmaLocalSourceImpl implements GemmaLocalSource {
 
   @override
   Future<String> evaluateCropImage(File imageFile, String prompt) async {
-    final bool usesExternalPipeline =
-        _customVisionClassifier != null && _customSynthesisGenerator != null;
-
-    Future<String> runEvaluation() async {
-      GemmaEngineManager.resetChatSession();
-      try {
-        if (!usesExternalPipeline) {
-          await GemmaEngineManager.ensureInitialized();
-        }
-        if (!await imageFile.exists()) {
-          throw Exception(kNonLeafRejectionMessage);
-        }
-
-        dev.log(
-          "Reading image bytes for Pass-1 visual triage (pixel-only, zero filename heuristics)",
-          name: 'GEMMA_LOCAL_SOURCE',
-        );
-        final rawBytes = await imageFile.readAsBytes();
-
-        if (rawBytes.isEmpty) {
-          throw Exception(kNonLeafRejectionMessage);
-        }
-
-        // Optimize image resolution to 512px max dimension to prevent native OOM crashes.
-        final imageBytes = await _optimizeImageBytes(rawBytes);
-
-        // PASS 1 (SautiLM-Nuru Collaborative Visual Triage): Native TFLite INT8 first, else VLM triage.
-        final classifier = _customVisionClassifier ?? TfliteNuruVisionClassifier();
-        final classification = await classifier.classifyCropImage(imageBytes, prompt);
-        if (!classification.isPlantLeaf) {
-          dev.log(
-            "Pass-1 classifier rejected non-plant image before SQLite RAG query.",
-            name: 'GEMMA_LOCAL_SOURCE',
-          );
-          return kNonLeafRejectionMessage;
-        }
-
-        // PASS 2A (Grounded Retrieval): Query SQLite FAO/IITA/NARS knowledge ONLY from visual classification.
-        final faoContext = await _fetchRagContextFromClassification(classification, prompt);
-
-        // PASS 2B (Expert Synthesis): Deterministic zero-hallucination agronomy card by default when
-        // verified CGIAR/IITA/NARS SQLite records exist; fall back to custom test hook or VLM only otherwise.
-        final hasVerifiedSqliteRecords =
-            faoContext.contains('[EXTRAITS FACTUELS RETROUVÉS VIA RAG SQLITE LOCAL');
-        final customSynth = _customSynthesisGenerator;
-        final String response;
-        if (customSynth != null) {
-          response = await customSynth(
-            imageBytes: imageBytes,
-            classification: classification,
-            faoContext: faoContext,
-            userPrompt: prompt,
-          );
-        } else if (hasVerifiedSqliteRecords) {
-          response = buildDeterministicAgronomyReport(
-            classification: classification,
-            faoContext: faoContext,
-          );
-        } else {
-          response = await _runDefaultVlmSynthesis(
-            imageBytes: imageBytes,
-            classification: classification,
-            faoContext: faoContext,
-            userPrompt: prompt,
-          );
-        }
-
-        if (response.trim().isNotEmpty) {
-          return TextSanitizer.cleanLatexAndFormatting(response);
-        }
-        throw Exception("L'analyse VLM n'a renvoyé aucun résultat.");
-      } catch (e, stack) {
-        dev.log(
-          "On-device image evaluation error",
-          name: 'GEMMA_LOCAL_SOURCE',
-          error: e,
-          stackTrace: stack,
-        );
-        rethrow;
-      } finally {
-        GemmaEngineManager.resetChatSession();
+    try {
+      if (!await imageFile.exists()) {
+        throw Exception(kNonLeafRejectionMessage);
       }
-    }
 
-    return usesExternalPipeline ? runEvaluation() : GemmaEngineManager.runWithLock(runEvaluation);
+      dev.log(
+        "Reading image bytes for Pass-1 SautiLM-Nuru-Agri visual triage (isolated :nuru_vision process, zero LiteRT-LM init)",
+        name: 'GEMMA_LOCAL_SOURCE',
+      );
+      final rawBytes = await imageFile.readAsBytes();
+
+      if (rawBytes.isEmpty) {
+        throw Exception(kNonLeafRejectionMessage);
+      }
+
+      // Optimize image resolution to 512px max dimension to keep IPC fast and prevent OOM.
+      final imageBytes = await _optimizeImageBytes(rawBytes);
+
+      // PASS 1 (SautiLM-Nuru-Agri INT8 TFLite in isolated :nuru_vision process).
+      final classifier = _customVisionClassifier ?? TfliteNuruVisionClassifier();
+      final classification = await classifier.classifyCropImage(imageBytes, prompt);
+      if (!classification.isPlantLeaf) {
+        dev.log(
+          "Pass-1 classifier rejected non-plant image before SQLite RAG query.",
+          name: 'GEMMA_LOCAL_SOURCE',
+        );
+        return kNonLeafRejectionMessage;
+      }
+
+      if (classification.isUncertain && _customSynthesisGenerator == null) {
+        dev.log(
+          "Pass-1 classifier abstained due to low confidence (${(classification.confidence * 100).round()}%).",
+          name: 'GEMMA_LOCAL_SOURCE',
+        );
+        return buildDeterministicAgronomyReport(
+          classification: classification,
+          faoContext: '',
+        );
+      }
+
+      // PASS 2A (Grounded Retrieval): Query SQLite FAO/IITA/NARS knowledge ONLY from visual classification.
+      final faoContext = await _fetchRagContextFromClassification(classification, prompt);
+
+      // PASS 2B (Expert Synthesis): Always render the deterministic zero-hallucination agronomy
+      // card from SautiLM-Nuru-Agri + SQLite RAG unless a custom synthesis hook is injected in tests.
+      // Never invokes a text-only 270M LLM with `supportImage: true`.
+      final customSynth = _customSynthesisGenerator;
+      final String response;
+      if (customSynth != null) {
+        response = await customSynth(
+          imageBytes: imageBytes,
+          classification: classification,
+          faoContext: faoContext,
+          userPrompt: prompt,
+        );
+      } else {
+        response = buildDeterministicAgronomyReport(
+          classification: classification,
+          faoContext: faoContext,
+        );
+      }
+
+      if (response.trim().isNotEmpty) {
+        return TextSanitizer.cleanLatexAndFormatting(response);
+      }
+      throw Exception("L'analyse visuelle n'a renvoyé aucun résultat.");
+    } catch (e, stack) {
+      dev.log(
+        "On-device image evaluation error",
+        name: 'GEMMA_LOCAL_SOURCE',
+        error: e,
+        stackTrace: stack,
+      );
+      rethrow;
+    }
   }
 
   /// Deterministic zero-hallucination structured agronomy card rendered strictly from
@@ -487,79 +451,35 @@ class GemmaLocalSourceImpl implements GemmaLocalSource {
       return kNonLeafRejectionMessage;
     }
     final confPct = (classification.confidence * 100).clamp(0, 100).round();
+    if (classification.isUncertain) {
+      return '''
+### $kUncertainLeafPrefix ($confPct %)
+Cette image ressemble à une feuille, mais `SautiLM-Nuru-Agri` n'a pas une confiance suffisante ($confPct %, seuil requis : 55 %) pour affirmer un diagnostic fiable.
+
+- **Détail :** ${classification.visualObservations}
+- **Cultures prises en charge :** Manioc (CMD, CBSD), Maïs (Rouille, Chenille légionnaire), Banane (Cercosporiose noire), Haricot (Tache angulaire), Tomate (Mildiou) et Feuille saine.
+- **Conseil :** Photographiez directement une vraie feuille au champ, bien éclairée et nette (évitez les photos d'écran d'ordinateur ou d'autres espèces végétales).
+'''.trim();
+    }
     final disease = classification.diseaseHint.isEmpty
         ? 'À confirmer par un agronome local'
         : classification.diseaseHint;
+    final protocolsSection = faoContext.trim().isNotEmpty
+        ? '''
+
+### 2. Protocoles et remèdes vérifiés (FAO / IITA / NARS)
+$faoContext'''
+        : '';
     return '''
-### 1. DIAGNOSTIC PRINCIPAL (SautiLM-Nuru-Agri + SQLite FTS5)
-- Culture : ${classification.cropLabel}
-- Maladie : $disease
-- Niveau de confiance (TFLite INT8) : $confPct%
-- Observations visuelles : ${classification.visualObservations}
+### 1. Diagnostic principal (SautiLM-Nuru-Agri)
+- **Culture** : ${classification.cropLabel}
+- **Maladie** : $disease
+- **Niveau de confiance (TFLite INT8)** : $confPct %
+- **Observations visuelles** : ${classification.visualObservations}$protocolsSection
 
-### 2. PROTOCOLES & REMÈDES VÉRIFIÉS (CGIAR / IITA / NARS)
-$faoContext
-
-### 3. NOTE DE RIGUEUR TERRAIN
-Ce bilan repose strictement sur la classification visuelle SautiLM-Nuru-Agri et la base agronomique hors ligne vérifiée (`gemmea_eac_agri.sqlite`). Aucun dosage chimique n'est inventé hors protocole officiel ; consulter les services NARS (INERA, NARO, RAB, ISABU, KALRO, TARI) en cas de doute.
+### Note de rigueur terrain
+Ce bilan repose sur la classification visuelle `SautiLM-Nuru-Agri` et les fiches agronomiques locales vérifiées. Aucun dosage chimique n'est inventé hors protocole officiel ; consultez un agronome NARS (INERA, NARO, RAB, ISABU, KALRO, TARI) en cas de doute.
 '''.trim();
-  }
-
-  Future<String> _runDefaultVlmSynthesis({
-    required Uint8List imageBytes,
-    required NuruVisionClassification classification,
-    required String faoContext,
-    required String userPrompt,
-  }) async {
-    final model = await _getVisionModel();
-    final session = await model.createSession();
-    final vlmPrompt = '''
-Vous êtes Juamea (architecture collaborative SautiLM-Nuru -> SQLite RAG -> SautiLM-Jua-Agri), l'assistant agronome IA d'analyse et de santé des cultures.
-Examinez attentivement l'image fournie et appuyez-vous UNIQUEMENT sur ce qui est visuellement observable et sur les extraits SQLite vérifiés ci-dessous.
-
-RÈGLE DE RIGUEUR :
-Si l'image n'est pas clairement une plante ou feuille agricole, répondez uniquement :
-"$kNonLeafRejectionMessage"
-Si une information clinique/agronomique ou chimique manque dans les extraits FAO/NARS ci-dessous, indiquez-le honnêtement sans inventer de dosage ni de référence officielle.
-
-TRIAGE VISUEL PRÉLIMINAIRE (SAUTILM-NURU) :
-- Culture suspectée : ${classification.cropLabel}
-- Symptôme/Maladie suspecté(e) : ${classification.diseaseHint.isEmpty ? 'à confirmer visuellement' : classification.diseaseHint}
-- Observations initiales : ${classification.visualObservations}
-
-Fournissez votre analyse structurée organisée selon les 7 rubriques suivantes (SANS AUCUN ÉMOJI) :
-   ### 1. DIAGNOSTIC PRINCIPAL & HYPOTHÈSES
-   - Culture : [Indiquer la culture exacte observée sur l'image : Maïs, Manioc, Haricot, Bananier, Tomate, ou Inconnue]
-   - Maladie : [Si la plante est en bonne santé, écrire EXPLICITEMENT : "Aucune maladie (Feuille Saine)". Si malade, indiquer le nom précis de la maladie]
-   - Niveau de confiance : [Exemple : 90%]
-   - Diagnostics différentiels : [Précisions ou facteurs environnementaux si applicables]
-   ### 2. SYMPTÔMES DÉTAILLÉS OBSERVÉS
-   (Décoloration, pustules, tavelures, enroulement, déformation du limbe, ou feuille intacte).
-   ### 3. CAUSES & VECTEURS (NORMES IITA / NARS)
-   (Agent pathogène et mode de transmission selon normes IITA/NARS, ou état physiologique sain).
-   ### 4. REMÈDES BIOLOGIQUES & TRAITEMENT ÉTAPE PAR ÉTAPE
-   (Recettes bio locales si maladie, ou conseils d'entretien préventif).
-   ### 5. GESTION DU SOL, NUTRIMENTS & IRRIGATION
-   (Drainage, compost, paillage, humidité).
-   ### 6. PLAN D'ACTION IMMÉDIAT
-   (Étape 1, Étape 2, Étape 3 pour l'agriculteur).
-   ### 7. DIRECTIVES & SOURCES OFFICIELLES
-   (Uniquement des références vérifiées FAO / IITA / NARS présentes ci-dessous).
-
-CONTEXTE RAG DE RÉFÉRENCE RETROUVÉ APRÈS TRIAGE VISUEL :
-$faoContext
-
-Consigne utilisateur : $userPrompt
-''';
-
-    await session.addQueryChunk(
-      Message.withImage(
-        text: vlmPrompt,
-        imageBytes: imageBytes,
-        isUser: true,
-      ),
-    );
-    return session.getResponse();
   }
 
   Future<Uint8List> _optimizeImageBytes(Uint8List inputBytes) async {
@@ -598,21 +518,33 @@ Consigne utilisateur : $userPrompt
       }
 
       final buffer = StringBuffer();
-      buffer.writeln("[EXTRAITS FACTUELS RETROUVÉS VIA RAG SQLITE LOCAL (NORMES FAO/IITA/NARS)]");
-      for (int i = 0; i < ragRecords.length; i++) {
+      for (int i = 0; i < ragRecords.length && i < 2; i++) {
         final r = ragRecords[i];
-        buffer.writeln("Extrait #${i + 1} - ${r['topic']} (${r['crop_name']}):");
-        buffer.writeln("- Citation Officielle: ${r['source_citation']}");
-        buffer.writeln("- Description & Agent Pathogène: ${r['content']}");
-        buffer.writeln("- Recette & Remède Organique: ${r['organic_remedy']}");
+        final topic = (r['topic'] ?? '').toString().trim();
+        final crop = (r['crop_name'] ?? '').toString().trim();
+        final source = (r['source_citation'] ?? '').toString().trim();
+        final content = (r['content'] ?? '').toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+        final remedy = (r['organic_remedy'] ?? '').toString().replaceAll(RegExp(r'\s+'), ' ').trim();
         final rawLoss = r['estimated_loss_pct'];
         final lossLabel = (rawLoss is num && rawLoss >= 0)
-            ? '${rawLoss.toStringAsFixed(0)}%'
+            ? '${rawLoss.toStringAsFixed(0)} %'
             : 'Non quantifiée (manuel CGIAR/NARS)';
-        buffer.writeln("- Perte Estimée: $lossLabel");
-        buffer.writeln("");
+
+        buffer.writeln('**Fiche ${i + 1} : $topic ($crop)**');
+        if (source.isNotEmpty) {
+          buffer.writeln('- **Source officielle :** $source');
+        }
+        if (content.isNotEmpty) {
+          final shortContent = content.length > 360 ? '${content.substring(0, 360)}...' : content;
+          buffer.writeln('- **Description :** $shortContent');
+        }
+        if (remedy.isNotEmpty && remedy.toLowerCase() != 'n/a') {
+          buffer.writeln('- **Remède et conduite :** $remedy');
+        }
+        buffer.writeln('- **Perte estimée :** $lossLabel');
+        buffer.writeln();
       }
-      return buffer.toString();
+      return buffer.toString().trim();
     } catch (e) {
       dev.log("Error querying SQLite RAG context: $e", name: 'GEMMA_LOCAL_SOURCE');
       return "BASE SQLITE RAG INDISPONIBLE POUR CETTE REQUÊTE : répondez prudemment à partir des observations visuelles sans inventer de référence FAO.";

@@ -8,7 +8,7 @@ These rules are mandatory across all code, UI, documentation, slides, and codela
 - **Zero Long Dashes (`—` or `–`):** NEVER use em-dashes (`—`, `&mdash;`) or en-dashes (`–`, `&ndash;`) anywhere in titles, headings, metadata, UI copy, tables, or comments.
   - In titles and headers: always use the pipe separator `|` (e.g., `On-Device AI with Flutter & Gemma | droidCon Uganda 2026`).
   - In sentences, lists, and ranges: use `:`, `;`, `,`, `to`, or a standard hyphen `-` (e.g., `3GB to 6GB RAM`, `180ms to 600ms`).
-- **Zero Emojis:** NEVER use emojis anywhere in UI widgets, HTML, markdown, labels, or code comments. Always use crisp SVG or Material/Lucide icons instead.
+- **Zero Emojis:** NEVER use emojis anywhere in UI widgets, HTML, markdown, labels, or code comments. Always use crisp inline SVG or Hugeicons (free stroke-rounded set, never Material or Lucide icons) instead.
 
 ---
 
@@ -31,9 +31,14 @@ These rules are mandatory across all code, UI, documentation, slides, and codela
 - **Typography System (Web & Codelabs):**
   - **UI & Body Text:** `'Figtree'`
   - **Code, Numbers/Digits (`0-9`, `+`), Technical Metrics & `@glosings0n` Handle:** `'JetBrains Mono'`
-  - **MusanTek Brand Wordmark:** `'Urbanist'` (`<span class="musantek-font"><span class="brand-bold">Losing</span>Tek</span>` with bold `Losing` and regular `Tek`).
+  - **MusanTek Brand Wordmark:** `'Urbanist'` (`<span class="musantek-font"><span class="brand-bold">Musan</span>Tek</span>` with bold `Musan` and regular `Tek`).
 
-## Institutional Identity & Brand Rule (Strict — Mandatory for All AI Agents)
+## Institutional Identity & Brand Rule (Strict: Mandatory for All AI Agents)
 
-* **Official Institution Name:** Always use **`SautiLM Research`** (or **`SautiLM`**, Bunia, Ituri, Democratic Republic of the Congo — `https://sautilm.com`) as the sole research institution, publisher, and model creator across all papers, system prompts, model cards, `CITATION.cff`, and UI strings.
+* **Official Institution Name:** Always use **`SautiLM Research`** (or **`SautiLM`**, Bunia, Ituri, Democratic Republic of the Congo | `https://sautilm.com`) as the sole research institution, publisher, and model creator across all papers, system prompts, model cards, `CITATION.cff`, and UI strings.
 * **Partner Role of MusanTek:** Never write `"MusanTek Research"` or `"by MusanTek"`. **MusanTek** (`https://musantek.com`) is strictly an engineering and incubation **partner** supporting SautiLM (note: existing Android technical package identifiers `com.musantek.*` must remain unchanged for APK compatibility).
+
+## Commits and pull requests
+
+- Never add a `Co-Authored-By` line, signature, link or any mention of Claude, Claude Code or Anthropic to commit messages, PR descriptions, tags or release notes.
+- The repository owner is the only author of commits and PRs.

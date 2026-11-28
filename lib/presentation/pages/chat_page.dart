@@ -14,15 +14,24 @@ class ChatPage extends StatefulWidget {
   State<ChatPage> createState() => _ChatPageState();
 }
 
-class _ChatPageState extends State<ChatPage> {
+class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   final TextEditingController _messageController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  final FocusNode _inputFocusNode = FocusNode();
   bool _isListening = false;
   String _activeSpeakingText = "";
+  double _lastKeyboardInset = 0.0;
+  bool _didInitialScroll = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _inputFocusNode.addListener(() {
+      if (_inputFocusNode.hasFocus) {
+        _scheduleScrollToBottom(immediate: false, extraDelayMs: 180);
+      }
+    });
     VoiceService.instance.onTtsComplete = () {
       if (mounted) {
         setState(() => _activeSpeakingText = "");
@@ -31,14 +40,50 @@ class _ChatPageState extends State<ChatPage> {
     context.read<ChatCubit>().loadChatHistory();
   }
 
-  void _scrollToBottom() {
-    if (_scrollController.hasClients) {
-      _scrollController.animateTo(
-        _scrollController.position.maxScrollExtent,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeOut,
-      );
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _inputFocusNode.dispose();
+    _messageController.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (!mounted) return;
+    final view = View.of(context);
+    final bottomInset = view.viewInsets.bottom / view.devicePixelRatio;
+    if (bottomInset > _lastKeyboardInset) {
+      // Keyboard opened or grew: immediately raise latest message above keyboard.
+      _scheduleScrollToBottom(immediate: true, extraDelayMs: 60);
+      _scheduleScrollToBottom(immediate: false, extraDelayMs: 220);
     }
+    _lastKeyboardInset = bottomInset;
+  }
+
+  void _scheduleScrollToBottom({bool immediate = false, int extraDelayMs = 0}) {
+    void doScroll() {
+      if (!mounted || !_scrollController.hasClients) return;
+      final target = _scrollController.position.maxScrollExtent;
+      if (immediate) {
+        _scrollController.jumpTo(target);
+      } else {
+        _scrollController.animateTo(
+          target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOut,
+        );
+      }
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      doScroll();
+      if (extraDelayMs > 0) {
+        Future.delayed(Duration(milliseconds: extraDelayMs), doScroll);
+      }
+    });
   }
 
   void _toggleMic() async {
@@ -89,7 +134,7 @@ class _ChatPageState extends State<ChatPage> {
       }
       context.read<ChatCubit>().sendMessage(text);
       _messageController.clear();
-      Future.delayed(const Duration(milliseconds: 100), _scrollToBottom);
+      _scheduleScrollToBottom(immediate: false, extraDelayMs: 80);
     }
   }
 
@@ -263,10 +308,15 @@ class _ChatPageState extends State<ChatPage> {
               child: BlocConsumer<ChatCubit, ChatState>(
                 listener: (context, state) {
                   if (state is ChatLoaded) {
-                    Future.delayed(
-                      const Duration(milliseconds: 100),
-                      _scrollToBottom,
-                    );
+                    if (!_didInitialScroll) {
+                      _didInitialScroll = true;
+                      _scheduleScrollToBottom(immediate: true, extraDelayMs: 120);
+                    } else {
+                      _scheduleScrollToBottom(
+                        immediate: state.isStreaming,
+                        extraDelayMs: 60,
+                      );
+                    }
 
                     // If the local function call updated the calendar, reload the dashboard elements in background
                     if (state.systemNotification != null) {
@@ -353,8 +403,11 @@ class _ChatPageState extends State<ChatPage> {
                             behavior: HitTestBehavior.translucent,
                             child: ListView.builder(
                               controller: _scrollController,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: AppSize.p16,
+                              padding: const EdgeInsets.fromLTRB(
+                                AppSize.p16,
+                                AppSize.p8,
+                                AppSize.p16,
+                                AppSize.p16,
                               ),
                               itemCount: state.messages.length,
                               itemBuilder: (context, index) {
@@ -366,6 +419,7 @@ class _ChatPageState extends State<ChatPage> {
                                 return _buildMessageBubble(
                                   message,
                                   isLastAndStreaming,
+                                  state.isModelMissing,
                                   strings,
                                 );
                               },
@@ -451,6 +505,7 @@ class _ChatPageState extends State<ChatPage> {
   Widget _buildMessageBubble(
     Message message,
     bool isLastAndStreaming,
+    bool isModelMissing,
     JuameaStringsData strings,
   ) {
     final isUser = message.isUser;
@@ -680,7 +735,7 @@ class _ChatPageState extends State<ChatPage> {
                             ),
                           ),
                         ),
-                        if (isJuameaMissingModelMessage(message.text)) ...[
+                        if (isModelMissing && isJuameaMissingModelMessage(message.text)) ...[
                           const SizedBox(height: 12.0),
                           SizedBox(
                             width: double.infinity,
@@ -760,9 +815,11 @@ class _ChatPageState extends State<ChatPage> {
             Expanded(
               child: TextField(
                 controller: _messageController,
+                focusNode: _inputFocusNode,
                 minLines: 1,
                 maxLines: 5,
                 keyboardType: TextInputType.multiline,
+                onTap: () => _scheduleScrollToBottom(immediate: false, extraDelayMs: 180),
                 onTapOutside: (event) => FocusScope.of(context).unfocus(),
                 textCapitalization: TextLinesSpacing.hasUnderlyingSpacing
                     ? TextCapitalization.sentences

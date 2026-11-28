@@ -97,9 +97,20 @@ flutter run --release
 
 ## Limitations Scientifiques & Transparence (Audit Terrain v5.1)
 
-1. **Benchmarks OOD *cross-dataset* (`467` photos terrain indépendantes)** : Si `SautiLM-Nuru-Agri v2` atteint `92.31 %` Macro-F1 sur sa validation multi-sources (`4 032` photos), l'évaluation aveugle hors-distribution sur `227` photos *PlantDoc test* + Wikimedia (`467` photos au total) mesure **`61.7 %`** brut et **`80.3 %`** sélectif (`conf >= 0.55`, `coverage 67.4 %`), avec un *domain shift* documenté sur `tomato_blight` (`14.1 %`), `banana_sigatoka` (`20.0 %`) et `non_plant` sauvage (`59.1 %`). Un ré-entraînement `v3` multi-domaines (`PlantDoc + FGVC + field crops`) et une campagne de validation terrain en RDC/EAC sont requis avant toute certification phytosanitaire officielle.
+1. **Benchmarks OOD *cross-dataset* (`467` photos terrain indépendantes)** : Si `SautiLM-Nuru-Agri v2` atteint `92.31 %` Macro-F1 sur sa validation multi-sources (`4 032` photos), l'évaluation aveugle hors-distribution sur `227` photos *PlantDoc test* + Wikimedia (`467` photos au total) mesure **`61.7 %`** brut et **`80.3 %`** sélectif (`conf >= 0.55`, `coverage 67.4 %`), avec un *domain shift* documenté sur `tomato_blight` (`14.1 %`), `banana_sigatoka` (`20.0 %`) et `non_plant` sauvage (`59.1 %` brut / `82.0 %` sélectif). Un ré-entraînement `v3` multi-domaines (`PlantDoc + FGVC + field crops`) et une campagne de validation terrain en RDC/EAC sont requis avant toute certification phytosanitaire officielle.
 2. **Rôle strict des petits LLM `270M`** : Les modèles `270M` ne prescrivent jamais de traitements libres hors extraits vérifiés ; **Juamea** rend par défaut la fiche déterministe `buildDeterministicAgronomyReport()` ancrée sur `gemmea_eac_agri.sqlite` (CGIAR/IITA/NARS, indexation native FTS5/FTS4 Android).
 3. **Confidentialité & Souveraineté** : **0 % de requêtes réseau** en usage terrain ; toutes les photos, analyses et bilans PDF restent localement sur le téléphone.
+
+---
+
+## Licences des sources documentaires
+
+Pour garantir une conformité complète en distribution store et déploiement ONG, les licences des poids IA et des corpus documentaires de l'écosystème SautiLM / Juamea sont strictement séparées :
+
+* **Poids Vision (`SautiLM-Nuru-Agri`)** : licence **Apache-2.0** (publié par SautiLM Research).
+* **Manuels agronomiques (`gemmea_eac_agri.sqlite`)** : guides techniques en accès ouvert CGIAR / IITA / CIMMYT / PABRA / FAO / instituts nationaux EAC (INERA, NARO, RAB, ISABU, KALRO, TARI), utilisés avec attribution et sans contenu encyclopédique générique.
+* **Guides cliniques de référence (écosystème SautiLM-Med / AfyaSpeak)** : guides humanitaires OMS / MSF en accès libre pour usage humanitaire et non commercial (toute redistribution commerciale reste soumise aux conditions MSF / OMS ; protocoles nationaux PNLP RDC issus des directives publiques du Ministère de la Santé).
+* **Textes juridiques (écosystème SautiLM-Ius)** : Constitution de la RDC, Codes nationaux congolais et Actes Uniformes OHADA (textes législatifs et réglementaires officiels du domaine public).
 
 ---
 

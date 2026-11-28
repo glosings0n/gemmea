@@ -249,7 +249,13 @@ class _HomePageState extends State<HomePage> {
                             Material(
                               color: Colors.transparent,
                               child: InkWell(
-                                onTap: () => JuameaModelModal.show(context),
+                                onTap: () async {
+                                  final chatCubit = context.read<ChatCubit>();
+                                  await JuameaModelModal.show(context);
+                                  if (mounted) {
+                                    chatCubit.refreshModelStatus();
+                                  }
+                                },
                                 borderRadius: BorderRadius.circular(10),
                                 child: Tooltip(
                                   message: strings.modelsTooltip,

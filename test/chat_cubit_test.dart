@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:bloc_test/bloc_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:flutter_edge_ai/flutter_edge_ai.dart';
+import 'package:juamea/data/datasources/sqlite_helper.dart';
 import 'package:juamea/domain/entities/calendar_event.dart';
 import 'package:juamea/domain/usecases/chat_usecases.dart';
 import 'package:juamea/domain/usecases/calendar_usecases.dart';
@@ -196,5 +197,91 @@ void main() {
         verifyNever(() => mockGetGemmaResponseStream.call(any(), any()));
       },
     );
+
+    blocTest<ChatCubit, ChatState>(
+      'runtime engine error mentioning SautiLM-Jua-Agri does NOT falsely set isModelMissing when model is installed',
+      build: () {
+        final mockCheck = MockCheckModelInstalled();
+        when(() => mockCheck.call()).thenAnswer((_) async => true);
+        when(() => mockSaveChatMessage.call(any())).thenAnswer((_) async {});
+        when(() => mockGetGemmaResponseStream.call(any(), any())).thenAnswer(
+          (_) => Stream<ModelResponse>.error(
+            Exception('SautiLM-Jua-Agri engine backend init failed'),
+          ),
+        );
+        final cubit = ChatCubit(
+          getChatMessages: mockGetChatMessages,
+          saveChatMessage: mockSaveChatMessage,
+          getGemmaResponseStream: mockGetGemmaResponseStream,
+          clearChat: mockClearChat,
+          addCalendarEvent: mockAddCalendarEvent,
+          updateRainStatus: mockUpdateRainStatus,
+          checkModelInstalled: mockCheck,
+        );
+        cubit.emit(ChatLoaded(messages: [], isStreaming: false, isModelMissing: false));
+        return cubit;
+      },
+      act: (cubit) => cubit.sendMessage('Hey'),
+      wait: const Duration(milliseconds: 100),
+      expect: () => [
+        isA<ChatLoaded>().having((s) => s.isStreaming, 'streaming starts', isTrue),
+        isA<ChatLoaded>().having((s) => s.messages.length, 'placeholder added', 2),
+        isA<ChatLoaded>()
+            .having((s) => s.isStreaming, 'stopped on error', isFalse)
+            .having((s) => s.isModelMissing, 'still installed', isFalse)
+            .having((s) => s.messages.last.text, 'fallback text', isNot(equals(kJuameaMissingModelPrompt))),
+      ],
+    );
+
+    blocTest<ChatCubit, ChatState>(
+      'refreshModelStatus clears isModelMissing and stale missing-model invite bubble once downloaded',
+      build: () {
+        final mockCheck = MockCheckModelInstalled();
+        when(() => mockCheck.call()).thenAnswer((_) async => true);
+        final cubit = ChatCubit(
+          getChatMessages: mockGetChatMessages,
+          saveChatMessage: mockSaveChatMessage,
+          getGemmaResponseStream: mockGetGemmaResponseStream,
+          clearChat: mockClearChat,
+          addCalendarEvent: mockAddCalendarEvent,
+          updateRainStatus: mockUpdateRainStatus,
+          checkModelInstalled: mockCheck,
+        );
+        cubit.emit(ChatLoaded(
+          messages: [
+            Message.text(text: 'Bonjour', isUser: true),
+            Message.text(text: kJuameaMissingModelPrompt, isUser: false),
+          ],
+          isStreaming: false,
+          isModelMissing: true,
+        ));
+        return cubit;
+      },
+      act: (cubit) => cubit.refreshModelStatus(),
+      expect: () => [
+        isA<ChatLoaded>()
+            .having((s) => s.isModelMissing, 'model now present', isFalse)
+            .having((s) => s.messages.any((m) => isJuameaMissingModelMessage(m.text)), 'stale invite cleared', isFalse),
+      ],
+    );
+
+    test('SQLiteHelper expands unaccented agronomy queries and filters PDF copyright noise', () {
+      final expanded = SQLiteHelper.expandAgronomyQuery("Je veux planter des mais, comment m'y prendre ?");
+      expect(expanded, contains('maïs'));
+      expect(expanded, contains('semis'));
+
+      expect(
+        SQLiteHelper.isPdfFrontMatterNoise({
+          'content': 'may not be used for any purpose without the written permission of their source. Suggested citation: Kinyua M',
+        }),
+        isTrue,
+      );
+      expect(
+        SQLiteHelper.isPdfFrontMatterNoise({
+          'content': 'La mosaïque du manioc est transmise par la mouche blanche Bemisia tabaci.',
+        }),
+        isFalse,
+      );
+    });
   });
 }

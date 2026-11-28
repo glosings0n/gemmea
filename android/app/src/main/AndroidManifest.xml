@@ -51,6 +51,11 @@
             android:name="flutterEmbedding"
             android:value="2" />
 
+        <service
+            android:name=".NuruVisionService"
+            android:exported="false"
+            android:process=":nuru_vision" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

@@ -175,13 +175,20 @@ SYMPTOMS: pustules brun-rougeâtres le long des feuilles
       final flatNoise = NuruTfliteDecoder.fromOutputProbabilities([0.12, 0.12, 0.12, 0.11, 0.11, 0.11, 0.11, 0.10, 0.10]);
       expect(flatNoise.isPlantLeaf, isFalse);
 
-      // Real leaf with low non_plant (5%) and split disease certainty (42% CMD vs 25% healthy)
-      // MUST NOT falsely say "Feuille non détectée"!
-      final moderateLeaf = NuruTfliteDecoder.fromOutputProbabilities([0.05, 0.25, 0.42, 0.12, 0.05, 0.03, 0.03, 0.03, 0.02]);
-      expect(moderateLeaf.isPlantLeaf, isTrue);
-      expect(moderateLeaf.cropLabel, 'Manioc');
-      expect(moderateLeaf.diseaseHint, contains('à confirmer'));
-      expect(moderateLeaf.confidence, closeTo(0.42, 0.001));
+      // Low-confidence leaf (< 55% manifest abstention threshold, e.g. 42% on an out-of-distribution leaf
+      // or monitor photo) MUST abstain honestly as `isUncertain: true` instead of falsely asserting a crop!
+      final uncertainLeaf = NuruTfliteDecoder.fromOutputProbabilities([0.05, 0.25, 0.42, 0.12, 0.05, 0.03, 0.03, 0.03, 0.02]);
+      expect(uncertainLeaf.isPlantLeaf, isTrue);
+      expect(uncertainLeaf.isUncertain, isTrue);
+      expect(uncertainLeaf.diseaseHint, contains('Diagnostic incertain'));
+      expect(uncertainLeaf.confidence, closeTo(0.42, 0.001));
+      final uncertainCard = GemmaLocalSourceImpl.buildDeterministicAgronomyReport(
+        classification: uncertainLeaf,
+        faoContext: '',
+      );
+      expect(uncertainCard, contains(kUncertainLeafPrefix));
+      expect(uncertainCard, contains('42 %'));
+      expect(uncertainCard, isNot(contains('[EXTRAITS FACTUELS')));
 
       final cbsd = NuruTfliteDecoder.fromOutputProbabilities([0.01, 0.02, 0.03, 0.87, 0.02, 0.02, 0.01, 0.01, 0.01]);
       expect(cbsd.isPlantLeaf, isTrue);
@@ -254,10 +261,44 @@ SYMPTOMS: pustules brun-rougeâtres le long des feuilles
       );
 
       final report = await source.evaluateCropImage(leafFile, 'Analyser cette feuille');
-      expect(report, contains('DIAGNOSTIC PRINCIPAL (SautiLM-Nuru-Agri + SQLite FTS5)'));
+      expect(report, contains('Diagnostic principal (SautiLM-Nuru-Agri)'));
       expect(report, contains('IITA Cassava Manual (2024)'));
       expect(report, contains('Non quantifiée (manuel CGIAR/NARS)'));
+      expect(report, isNot(contains('[EXTRAITS FACTUELS')));
       expect(report, isNot(contains('-1.0%')));
+    });
+
+    test('Production evaluateCropImage with empty SQLite RAG still returns deterministic report without invoking VLM', () async {
+      final leafFile = File('${tempDir.path}/IMG_HEALTHY.jpg');
+      await leafFile.writeAsBytes(Uint8List.fromList([4, 3, 2, 1]));
+
+      final source = GemmaLocalSourceImpl(
+        visionClassifier: _FakeVisionClassifier(
+          const NuruVisionClassification(
+            isPlantLeaf: true,
+            cropLabel: 'Feuille saine',
+            diseaseHint: 'Aucune maladie (Feuille Saine)',
+            visualObservations: 'Limbe foliaire uniforme.',
+            confidence: 0.94,
+          ),
+        ),
+        ragSearch: (_) async => [],
+      );
+
+      final report = await source.evaluateCropImage(leafFile, 'Analyser');
+      expect(report, contains('Diagnostic principal (SautiLM-Nuru-Agri)'));
+      expect(report, contains('Feuille saine'));
+      expect(report, contains('94 %'));
+    });
+
+    test('TfliteNuruVisionClassifier without fallback throws clean error instead of invoking text-only VLM', () async {
+      final classifier = TfliteNuruVisionClassifier(
+        nativeInvokeOverride: (_) async => null,
+      );
+      await expectLater(
+        () => classifier.classifyCropImage(Uint8List.fromList([1, 2, 3]), ''),
+        throwsA(isA<Exception>()),
+      );
     });
   });
 }

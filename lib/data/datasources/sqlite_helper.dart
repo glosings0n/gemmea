@@ -566,6 +566,67 @@ class SQLiteHelper {
     }
   }
 
+  /// Expands common unaccented French / English / Swahili farmer queries into bilingual
+  /// agronomic terms so queries like "planter des mais" match "Maïs", "semis", and "maize".
+  @visibleForTesting
+  static String expandAgronomyQuery(String query) {
+    final ascii = _stripAccents(query.toLowerCase());
+    final extras = <String>[];
+    if (RegExp(r'\b(mais|mahindi)\b').hasMatch(ascii)) {
+      extras.add('maïs maize');
+    }
+    if (RegExp(r'\b(planter|semer|semis|cultiver|kupanda)\b').hasMatch(ascii)) {
+      extras.add('semis calendrier ecartement planting');
+    }
+    if (RegExp(r'\b(manioc|muhogo)\b').hasMatch(ascii)) {
+      extras.add('manioc cassava');
+    }
+    if (RegExp(r'\b(haricot|haricots|maharagwe|maharage)\b').hasMatch(ascii)) {
+      extras.add('haricot bean');
+    }
+    if (ascii.contains('tache angulaire') || ascii.contains('angular')) {
+      extras.add('angular leaf spot pseudocercospora');
+    }
+    if (ascii.contains('mosaique')) {
+      extras.add('mosaïque mosaic cmd');
+    }
+    if (ascii.contains('rouille')) {
+      extras.add('rouille rust puccinia');
+    }
+    if (ascii.contains('chenille') || ascii.contains('faw')) {
+      extras.add('chenille legionnaire armyworm spodoptera');
+    }
+    if (ascii.contains('banane') || ascii.contains('bananier') || ascii.contains('ndizi')) {
+      extras.add('banane banana sigatoka bxw');
+    }
+    if (ascii.contains('tomate') || ascii.contains('nyanya')) {
+      extras.add('tomate tomato blight mildiou');
+    }
+    if (extras.isEmpty) return query;
+    return '$query ${extras.join(' ')}';
+  }
+
+  /// Filters out PDF front-matter, copyright notices, ISBN, and table-of-contents fragments
+  /// that should never appear as agronomic guidance.
+  @visibleForTesting
+  static bool isPdfFrontMatterNoise(Map<String, dynamic> row) {
+    final content = (row['content'] ?? '').toString().toLowerCase();
+    const noiseMarkers = [
+      'written permission',
+      'suggested citation',
+      'all rights reserved',
+      'table of contents',
+      'list of figures',
+      'list of tables',
+      'copyright ©',
+      'isbn ',
+      'acknowledgements',
+      'published by',
+      'may not be used for any purpose',
+    ];
+    return noiseMarkers.any(content.contains);
+  }
+
   // --- Helpers for FAO Knowledge Base (RAG) ---
   Future<List<Map<String, dynamic>>> searchFAOKnowledge(
     String query, {
@@ -574,13 +635,34 @@ class SQLiteHelper {
     try {
       final activeCountry =
           (countryCode ?? await getSelectedCountryCode()).trim().toUpperCase();
+      final expandedQuery = expandAgronomyQuery(query);
+      final isPlantingQuestion = RegExp(
+        r'\b(planter|semer|semis|quand planter|comment planter|ecartement|calendrier|kupanda|plant)\b',
+      ).hasMatch(_stripAccents(query.toLowerCase()));
+
       final eacRunner = await _getEacRunner();
+      final merged = <Map<String, dynamic>>[];
+
+      // For general planting/calendar queries, include the clean curated FAO calendar & spacing
+      // sheet from local `fao_knowledge_base` first so farmers get exact spacing (75cm x 25cm, etc.).
+      if (isPlantingQuestion && !Platform.environment.containsKey('FLUTTER_TEST')) {
+        try {
+          final db = await database;
+          final calendarRows = await db.query(
+            'fao_knowledge_base',
+            where: "topic LIKE '%Calendrier%'",
+            limit: 1,
+          );
+          merged.addAll(calendarRows);
+        } catch (_) {}
+      }
+
       if (eacRunner != null) {
         final passages = await SqliteFts5RagEngine.queryTable(
           queryRunner: eacRunner,
           ftsTable: 'agri_fts',
           contentTable: 'agri_knowledge',
-          query: query,
+          query: expandedQuery,
           searchColumns: const [
             'country_code',
             'region',
@@ -590,14 +672,17 @@ class SQLiteHelper {
             'content',
             'organic_remedy',
           ],
-          limit: 8,
+          limit: 12,
         );
         if (passages.isNotEmpty) {
-          final rows = passages.map((pItem) {
-            final m = Map<String, dynamic>.from(pItem.metadata);
-            m['source_citation'] ??= pItem.sourceCitation;
-            return m;
-          }).toList();
+          final rows = passages
+              .map((pItem) {
+                final m = Map<String, dynamic>.from(pItem.metadata);
+                m['source_citation'] ??= pItem.sourceCitation;
+                return m;
+              })
+              .where((m) => !isPdfFrontMatterNoise(m))
+              .toList();
           int countryRank(Map<String, dynamic> r) {
             final cc = '${r['country_code'] ?? ''}'.toUpperCase();
             if (cc == activeCountry) return 0;
@@ -605,21 +690,27 @@ class SQLiteHelper {
             return 2;
           }
           rows.sort((a, b) => countryRank(a).compareTo(countryRank(b)));
-          return rows.take(4).toList();
+          merged.addAll(rows);
+          if (merged.isNotEmpty) {
+            return merged.take(4).toList();
+          }
         }
+      }
+      if (merged.isNotEmpty) {
+        return merged.take(4).toList();
       }
 
       final db = await database;
 
       // 1. Clean, strip accents & normalize query
-      final normalized = _stripAccents(query.toLowerCase()).replaceAll(RegExp(r'[^a-z0-9\s]'), ' ');
+      final normalized = _stripAccents(expandedQuery.toLowerCase()).replaceAll(RegExp(r'[^a-z0-9\s]'), ' ');
       final rawTokens = normalized.split(RegExp(r'\s+')).where((t) => t.trim().isNotEmpty).toList();
       
       // 2. Filter out stopwords and very short noise words
       final terms = rawTokens.where((t) => t.length > 2 && !_frenchStopWords.contains(t)).toList();
 
       if (terms.isEmpty) {
-        return await db.query('fao_knowledge_base', limit: 3);
+        return [];
       }
 
       // 3. Attempt FTS5 Full-Text Search first if available
@@ -672,8 +763,8 @@ class SQLiteHelper {
         return topResults;
       }
 
-      // 5. Default Fallback
-      return await db.query('fao_knowledge_base', limit: 3);
+      // 5. No relevant agronomic match: return empty list (never inject unrelated FAO rows on casual chat)
+      return [];
     } catch (e, stack) {
       dev.log("Error searching FAO knowledge base", name: 'SQLITE_HELPER', error: e, stackTrace: stack);
       return [];

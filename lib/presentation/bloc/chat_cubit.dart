@@ -118,6 +118,19 @@ class ChatCubit extends Cubit<ChatState> {
     final current = state;
     if (current is! ChatLoaded) return;
     final missing = await _isModelMissingNow();
+    if (!missing) {
+      final cleanedMessages = current.messages
+          .where((m) => m.isUser || !isJuameaMissingModelMessage(m.text))
+          .toList();
+      if (missing != current.isModelMissing ||
+          cleanedMessages.length != current.messages.length) {
+        emit(current.copyWith(
+          messages: cleanedMessages,
+          isModelMissing: false,
+        ));
+      }
+      return;
+    }
     if (missing != current.isModelMissing) {
       emit(current.copyWith(isModelMissing: missing));
     }
@@ -295,10 +308,10 @@ class ChatCubit extends Cubit<ChatState> {
 
   void _handleStreamError(Object error) {
     final errorMsg = error.toString();
-    final isMissingModel = error is ModelNotInstalledException ||
-        errorMsg.contains('SautiLM-Jua-Agri') ||
-        errorMsg.contains('pas encore téléchargé') ||
-        errorMsg.contains('introuvable');
+    // Only mark the model as missing on an explicit ModelNotInstalledException.
+    // Runtime engine errors on an installed file must NEVER falsely tell the user
+    // that the model is not downloaded.
+    final isMissingModel = error is ModelNotInstalledException;
 
     final currentState = state;
     if (currentState is ChatLoaded) {
@@ -321,7 +334,11 @@ class ChatCubit extends Cubit<ChatState> {
       );
       streamMessages.add(errorModelMessage);
       saveChatMessage(errorModelMessage);
-      emit(currentState.copyWith(messages: streamMessages, isStreaming: false));
+      emit(currentState.copyWith(
+        messages: streamMessages,
+        isStreaming: false,
+        isModelMissing: false,
+      ));
     } else {
       emit(ChatError(errorMsg));
     }

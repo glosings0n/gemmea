@@ -115,6 +115,10 @@ class _JuameaModelModalState extends State<JuameaModelModal> {
       } catch (_) {}
       await _refreshLocalStatus();
       if (!mounted) return;
+      try {
+        await context.read<ChatCubit>().refreshModelStatus();
+      } catch (_) {}
+      if (!mounted) return;
       setState(() {
         _isDownloading = false;
         _updateResult = null;
@@ -177,6 +181,10 @@ class _JuameaModelModalState extends State<JuameaModelModal> {
     });
     await JuameaModelManager.deleteLocalModel();
     await _refreshLocalStatus();
+    if (!mounted) return;
+    try {
+      await context.read<ChatCubit>().refreshModelStatus();
+    } catch (_) {}
     if (!mounted) return;
     setState(() {
       _isDeleting = false;
