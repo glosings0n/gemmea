@@ -43,6 +43,7 @@ flutter:
     - assets/images/
     - assets/data/
     - assets/models/
+    - assets/fonts/licenses/
     - assets/images/logo.png
     - shorebird.yaml
   fonts:

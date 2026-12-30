@@ -2,12 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:juamea/core/core.dart';
+import 'package:juamea/core/theme/font_licenses.dart';
 import 'package:juamea/data/data.dart';
 import 'package:juamea/domain/domain.dart';
 import 'package:juamea/presentation/presentation.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  registerFontLicenses();
 
   // Keep system status bar icons dark in light mode
   SystemChrome.setSystemUIOverlayStyle(SystemUiOverlayStyle.dark);

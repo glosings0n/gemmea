@@ -4,6 +4,7 @@ import 'package:hugeicons/hugeicons.dart';
 import 'package:juamea/core/core.dart';
 import 'package:juamea/domain/entities/eac_country_profile.dart';
 import 'package:juamea/presentation/bloc/bloc.dart';
+import 'package:juamea/presentation/pages/licenses_page.dart';
 import 'package:juamea/presentation/pages/pages.dart';
 import 'package:juamea/presentation/widgets/widgets.dart';
 
@@ -579,6 +580,20 @@ class _HomePageState extends State<HomePage> {
                               ),
                             );
                           }),
+                          const SizedBox(height: 12),
+                          Center(
+                            child: TextButton(
+                              onPressed: () => LicensesPage.open(context),
+                              child: const Text(
+                                'Licences',
+                                style: TextStyle(
+                                  fontFamily: 'Figtree',
+                                  fontSize: 12,
+                                  color: AppColors.textGrey,
+                                ),
+                              ),
+                            ),
+                          ),
                         ],
                       ),
                     ),
